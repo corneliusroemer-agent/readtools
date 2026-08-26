@@ -97,10 +97,27 @@ public class ValidateServer {
 
   private final ObjectMapper mapper = new ObjectMapper();
   private Semaphore validationSlots;
+  private HttpServer httpServer;
+  private ExecutorService executor;
   private final AtomicBoolean ready = new AtomicBoolean(false);
   private Path healthProbeFile;
 
   public static void main(String[] args) {
+    ValidateServer server = configure(args);
+    if (server == null) {
+      return;
+    }
+
+    try {
+      server.run();
+    } catch (IOException e) {
+      System.err.println("ERROR: could not start server: " + e.getMessage());
+      System.exit(2);
+    }
+  }
+
+  /** Parses arguments into a configured server, or null if usage was all that was asked for. */
+  static ValidateServer configure(String... args) {
     ValidateServer server = new ValidateServer();
     JCommander jc =
         JCommander.newBuilder().addObject(server).programName("readtools-validate server").build();
@@ -115,21 +132,16 @@ public class ValidateServer {
 
     if (server.help) {
       jc.usage();
-      return;
+      return null;
     }
-
-    try {
-      server.run();
-    } catch (IOException e) {
-      System.err.println("ERROR: could not start server: " + e.getMessage());
-      System.exit(2);
-    }
+    return server;
   }
 
-  private void run() throws IOException {
+  /** Starts listening and returns once the server is warmed up and serving. */
+  void run() throws IOException {
     validationSlots = new Semaphore(threads);
 
-    HttpServer httpServer = HttpServer.create(new InetSocketAddress(host, port), 0);
+    httpServer = HttpServer.create(new InetSocketAddress(host, port), 0);
     // Without an explicit executor HttpServer runs every handler on the dispatch thread, i.e.
     // serially, which would give up the concurrency this server exists to provide.
     //
@@ -139,19 +151,13 @@ public class ValidateServer {
     // pod also evicts deacon's multi-gigabyte in-memory index. Threads are cheap; what needs
     // bounding is the number of validations allocating read buffers at once, and that is exactly
     // what the semaphore bounds.
-    ExecutorService executor = Executors.newCachedThreadPool();
+    executor = Executors.newCachedThreadPool();
     httpServer.setExecutor(executor);
 
     httpServer.createContext("/validate", this::handleValidate);
     httpServer.createContext("/health", this::handleHealth);
 
-    Runtime.getRuntime()
-        .addShutdownHook(
-            new Thread(
-                () -> {
-                  httpServer.stop(0);
-                  executor.shutdownNow();
-                }));
+    Runtime.getRuntime().addShutdownHook(new Thread(this::stop));
 
     httpServer.start();
     System.err.printf(
@@ -161,6 +167,16 @@ public class ValidateServer {
     warmUp();
     ready.set(true);
     System.err.println("readtools validation server ready");
+  }
+
+  /** Stops listening and releases the handler threads. */
+  void stop() {
+    if (httpServer != null) {
+      httpServer.stop(0);
+    }
+    if (executor != null) {
+      executor.shutdownNow();
+    }
   }
 
   private void handleValidate(HttpExchange exchange) throws IOException {
@@ -173,8 +189,13 @@ public class ValidateServer {
       JsonNode request;
       try (InputStream body = exchange.getRequestBody()) {
         byte[] raw = body.readNBytes(MAX_REQUEST_BYTES);
+        // Otherwise an oversized body arrives as truncated JSON and is reported as malformed.
+        if (body.read() != -1) {
+          respondError(exchange, 413, "request body larger than " + MAX_REQUEST_BYTES + " bytes");
+          return;
+        }
         request = mapper.readTree(raw);
-      } catch (Exception e) {
+      } catch (IOException | RuntimeException e) {
         respondError(exchange, 400, "could not parse request body: " + e.getMessage());
         return;
       }

@@ -47,7 +47,7 @@ public class ValidateServerTest {
   private static final ObjectMapper MAPPER = new ObjectMapper();
 
   private static int port;
-  private static Thread serverThread;
+  private static ValidateServer server;
   private static Path tempDir;
 
   @BeforeClass
@@ -57,32 +57,33 @@ public class ValidateServerTest {
       port = socket.getLocalPort();
     }
 
-    serverThread =
-        new Thread(
-            () ->
-                ValidateServer.main(
-                    new String[] {
-                      "--port", String.valueOf(port),
-                      "--threads", "2",
-                      // Warm-up only affects speed, and would make the test slow.
-                      "--warmup-rounds", "0"
-                    }));
-    serverThread.setDaemon(true);
-    serverThread.start();
+    server =
+        ValidateServer.configure(
+            "--port", String.valueOf(port),
+            "--threads", "2",
+            // Warm-up only affects speed, and would make the test slow.
+            "--warmup-rounds", "0");
+    server.run();
 
-    long deadline = System.currentTimeMillis() + 30_000;
-    while (System.currentTimeMillis() < deadline) {
-      if (statusOf("/health") == 200) {
-        return;
-      }
-      Thread.sleep(100);
+    if (statusOf("/health") != 200) {
+      throw new IllegalStateException("server did not become healthy");
     }
-    throw new IllegalStateException("server did not become healthy");
   }
 
   @AfterClass
   public static void stopServer() {
-    serverThread.interrupt();
+    server.stop();
+  }
+
+  /** The port must be free again afterwards, i.e. stop() really stops it. */
+  @Test
+  public void stopReleasesThePort() throws Exception {
+    ValidateServer other = ValidateServer.configure("--port", "0", "--warmup-rounds", "0");
+    other.run();
+    other.stop();
+    try (ServerSocket socket = new ServerSocket(0)) {
+      assertTrue(socket.getLocalPort() > 0);
+    }
   }
 
   /**
