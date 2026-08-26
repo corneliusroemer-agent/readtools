@@ -229,8 +229,10 @@ public class ValidateServer {
       } finally {
         validationSlots.release();
       }
-    } catch (RuntimeException e) {
-      // Never let one bad request kill the handler thread silently.
+    } catch (Throwable e) {
+      // Throwable, not RuntimeException: a validation large enough to exhaust the heap throws
+      // OutOfMemoryError, which is an Error. Letting it escape leaves the exchange unanswered, so
+      // the caller waits out its whole timeout instead of being told the request failed.
       ObjectNode response = mapper.createObjectNode();
       response.put("exitCode", 2);
       response.put("stdout", "");
@@ -248,7 +250,7 @@ public class ValidateServer {
         PrintStream err = new PrintStream(errBytes, true, StandardCharsets.UTF_8)) {
       try {
         exitCode = ValidationRunner.validate(files, format, full, out, err);
-      } catch (RuntimeException e) {
+      } catch (RuntimeException | StackOverflowError | OutOfMemoryError e) {
         // ValidateCli would have died here and the caller would have seen a stack trace on
         // stderr with no RESULT line; reproduce that shape rather than inventing a verdict.
         exitCode = 2;
